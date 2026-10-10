@@ -19,6 +19,11 @@ function parseJson(value, fallback) {
 	}
 }
 
+function normalizeSyncFolder(value) {
+	const folder = String(value || 'inbox').trim() || 'inbox';
+	return folder.toLowerCase() === 'inbox' ? 'inbox' : folder;
+}
+
 function addressValue(value) {
 	return {
 		address: value?.emailAddress?.address || '',
@@ -262,7 +267,7 @@ const mailSyncService = {
 		}
 
 		const settings = parseJson(connection.settings, {});
-		const folder = String(options.folder || settings.folder || 'inbox').toLowerCase();
+		const folder = normalizeSyncFolder(options.folder || settings.folder);
 		const pageToken = String(options.pageToken || '');
 		const pageIdentity = pageToken || String(options.nextLink || '');
 		const claim = await claimSyncTask(c, connection.connectionId, folder, pageIdentity);
@@ -395,7 +400,7 @@ const mailSyncService = {
 				return {
 					body: {
 						connectionId: row.connectionId,
-						folder: String(options.folder || settings.folder || 'inbox').toLowerCase(),
+						folder: normalizeSyncFolder(options.folder || settings.folder),
 						top: options.top || settings.pageSize || 20,
 						syncAll: adapter?.supportsIncrementalPages === true,
 					},

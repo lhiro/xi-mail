@@ -9,8 +9,12 @@ browser/CDP state so the same flow can be re-run from CI or an ops shell.
 - `scripts/outlook-oauth-tokens.mjs`: CLI entry point.
 - `scripts/lib/outlook-oauth-client.mjs`: Microsoft login, recovery proof,
   consent, authorization-code exchange, and Graph `/me` verification.
-- `scripts/lib/ximail-client.mjs`: Xi-Mail API client plus recovery-code lookup
-  from a configured Gmail mailbox.
+- `scripts/lib/ximail-client.mjs`: Xi-Mail import/sync client and optional
+  Xi-Mail recovery-code lookup.
+- `scripts/lib/local-gmail-code-provider.mjs`: direct Gmail IMAP code lookup
+  using app passwords, without Xi-Mail sync or D1 queries.
+- `scripts/lib/outlook-oauth-run-guard.mjs`: persisted local stop state checked
+  before any mailbox or provider request.
 - `scripts/lib/http-cookie-client.mjs`: minimal cookie jar for protocol requests.
 - `scripts/lib/env.mjs`: dotenv, account-list, and CLI option helpers.
 
@@ -31,15 +35,55 @@ source control.
 1. A Xi-Mail admin/user environment file containing `XI_MAIL_URL` or
    `XI_MAIL_BASE_URL`, `XI_MAIL_LOGIN_EMAIL`, `XI_MAIL_LOGIN_PASSWORD`, and
    `XI_MAIL_ADMIN_TOKEN` when `--import` is used.
-2. A Gmail recovery mailbox already imported as a `gmail` connection in Xi-Mail.
-3. The recovery mailbox can receive Microsoft security-code messages.
+2. A Gmail app password for each recovery mailbox in an ignored local env file.
+3. An IMAP-capable proxy if direct access to `imap.gmail.com:993` is unavailable.
+
+The default local recovery file is the repo's ignored `.env.local` (mode `0600`):
+
+```dotenv
+GMAIL_RECOVERY_ACCOUNTS=recovery@example.com----app_password
+GMAIL_IMAP_PROXIES=http://127.0.0.1:7890,socks5://127.0.0.1:12377
+```
+
+The provider tries proxies in order, searches INBOX and then Gmail All Mail,
+and rejects messages older than the current authorization attempt. Use
+`--recovery-env-file` to select a different local file.
 
 ## Dry run
+
+### Pending inventory audit without provider login
+
+`scripts/outlook-pending-audit.mjs` separates known per-account issues from
+other pending connections. It does not call Microsoft, fetch recovery codes,
+create tokens, import credentials, or clear the protocol runner's pause state.
+
+Read the Xi-Mail connection inventory once to create a private local snapshot:
+
+```bash
+node scripts/outlook-pending-audit.mjs --refresh-snapshot
+```
+
+Later audits use only local files:
+
+```bash
+node scripts/outlook-pending-audit.mjs
+```
+
+The ignored `.outlook-oauth-run.local/pending-audit.json` has separate `review`
+and `pending` lists. A single account issue does not terminate this read-only
+audit. Accounts in `pending` are labelled `awaiting_authorization` and
+`loginVerified=false`; this is not evidence of completed OAuth or usable tokens.
+Connection snapshots and audit reports are written with mode `0600`; passwords,
+codes, and tokens are excluded. An absent snapshot is an error rather than an
+implicit network fetch.
+
+### Protocol selection preview
 
 ```bash
 node scripts/outlook-oauth-tokens.mjs \
   --file /path/to/outlook.txt \
   --status-file /tmp/previous-classifier.jsonl \
+  --only-pending \
   --recovery-email recovery@example.com \
   --max 5 \
   --dry-run
@@ -54,6 +98,7 @@ node scripts/outlook-oauth-tokens.mjs \
   --env-file /path/to/.env \
   --file /path/to/outlook.txt \
   --status-file /tmp/previous-classifier.jsonl \
+  --only-pending \
   --recovery-email recovery@example.com \
   --out-dir /tmp/xi-mail-outlook-oauth-run \
   --max 20 \
@@ -68,9 +113,19 @@ for different accounts, and serialized processing avoids code collisions.
 The runner stops after five non-success statuses by default; use
 `--max-failures 0` only for a supervised diagnostic run.
 
-When one recovery mailbox is rate-limited, rotate already-imported recovery
-mailboxes by account index. The code lookup uses the mailbox selected for the
-current account, while still matching the Microsoft message to that account:
+Microsoft `/Abuse` pages stop the batch immediately. Abuse and failure-limit
+stops are persisted in the repo's ignored `.outlook-oauth-run.local/pause.json`
+(mode `0600`). Later CLI invocations, including ones with another output
+directory, exit with code `2` before making network requests while paused.
+There is no automatic expiry: investigate the recorded problem and resolve
+the provider's account requirements before resuming. A `/recover` page that
+requires account recovery is reported as `account_recovery_required`, not as
+a missing OTP form; the runner does not change passwords or submit authenticator
+approvals.
+
+For multiple configured recovery mailboxes, code lookup uses the mailbox
+selected for the current account and matches the Microsoft message to that
+account:
 
 ```bash
 node scripts/outlook-oauth-tokens.mjs \
@@ -79,15 +134,15 @@ node scripts/outlook-oauth-tokens.mjs \
   --recovery-emails recovery-a@gmail.com,recovery-b@gmail.com \
   --delay-seconds 90 \
   --failure-delay-seconds 300 \
-  --max-failures 0
+  --max-failures 5
 ```
 
 `--delay-seconds` spaces every account attempt. The failure cooldown applies
 after Microsoft returns a send/verification error, which prevents immediately
 retrying the same provider-side rate-limit window.
 
-If Xi-Mail's D1 quota is exhausted, code lookup can use the local Gmail IMAP
-credentials from `GMAIL_ACCOUNTS` instead of the Xi-Mail Gmail connection:
+Direct Gmail IMAP is the default code source. It also accepts credentials from
+`GMAIL_ACCOUNTS` or `GMAIL_ADDRESS` / `GMAIL_IMAP_PASSWORD`:
 
 ```bash
 node scripts/outlook-oauth-tokens.mjs \
@@ -101,8 +156,7 @@ Use `--proxy-files /path/proxy.txt` for a backup node. A backup proxy is only
 selected after a transport failure such as timeout or unreachable host; a
 Microsoft OTP rejection stays on cooldown because changing IPs does not turn a
 provider rejection into a valid authorization. Exhausted transient attempts
-are recorded as `deferred` and remain eligible for a later pass, while the run's
-failure counter is reserved for terminal protocol/account failures.
+are recorded as `deferred` and count toward the run's non-success limit too.
 
 ## Recommended pacing and regions
 
@@ -145,9 +199,9 @@ The import payload is normalized as `provider=outlook`, `protocol=graph`, and
 
 ## Recovery-code matching
 
-The Xi-Mail code provider intentionally filters by:
+The local Gmail code provider intentionally filters by:
 
-- Gmail connection email and provider type;
+- configured Gmail account and selected IMAP mailbox;
 - message subject `Microsoft account security code`;
 - message timestamp after the protocol request starts;
 - the masked account prefix contained in the Microsoft email body.

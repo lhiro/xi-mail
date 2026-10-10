@@ -3,6 +3,7 @@
 import { appendFile, chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
 	hasFlag,
 	loadDotenv,
@@ -13,7 +14,8 @@ import {
 } from './lib/env.mjs';
 import { OutlookProtocolOAuthClient } from './lib/outlook-oauth-client.mjs';
 import { createXiMailClientFromEnv, createXiMailCodeProvider } from './lib/ximail-client.mjs';
-import { createLocalGmailCodeProvider } from './lib/local-gmail-code-provider.mjs';
+import { createLocalGmailCodeProvider, hasLocalGmailCredentials } from './lib/local-gmail-code-provider.mjs';
+import { assertRunNotPaused, pauseRun, RunPausedError } from './lib/outlook-oauth-run-guard.mjs';
 
 function usage() {
 	return `Usage:
@@ -21,17 +23,19 @@ function usage() {
 
 Options:
   --env-file <path>       dotenv with XI_MAIL_* values (default: codex-team-oauth .env)
+  --recovery-env-file <path> local Gmail credentials and proxies (default: repo .env.local)
   --out-dir <path>        output directory (default: /tmp/xi-mail-outlook-oauth-run)
   --status-file <path>    JSONL result file to select indexes from a previous classifier
   --only-status <csv>     statuses to select from --status-file (default: needs_recovery_email,needs_recovery_code)
   --start-index <n>       original account index lower bound (default: 0)
+  --only-pending          select only Outlook connections still pending in xi-mail
   --max <n>               max accounts to process (default: 5)
   --max-failures <n>      stop the run after this many non-success results (default: 5; 0 disables)
   --concurrency <n>       workers; default 1 to avoid code collisions
   --recovery-emails <csv> rotate recovery mailboxes by account index (default: --recovery-email)
   --delay-seconds <n>     minimum delay between account attempts (default: 90)
   --failure-delay-seconds <n> extra cooldown after a provider/rate-limit failure (default: 300)
-  --code-source <name>    ximail or local-imap (default: ximail)
+  --code-source <name>    local-imap or ximail (default: local-imap)
   --retry-attempts <n>    retries per transient account failure (default: 3)
   --retry-backoff-seconds <n> base retry backoff (default: failure cooldown)
   --proxy-files <csv>     backup proxy files, used only after network failures
@@ -164,9 +168,11 @@ if (hasFlag(args, '--help') || hasFlag(args, '-h')) {
 }
 
 const envFile = optionValue(args, '--env-file', '/Users/lhiro/Desktop/project/research/codex-team-oauth/.env');
+const recoveryEnvFile = optionValue(args, '--recovery-env-file', new URL('../.env.local', import.meta.url).pathname);
 const env = {
 	...process.env,
 	...(existsSync(envFile) ? await loadDotenv(envFile) : {}),
+	...(existsSync(recoveryEnvFile) ? await loadDotenv(recoveryEnvFile) : {}),
 };
 const accountFile = optionValue(args, '--file', env.OUTLOOK_FILE || '/Users/lhiro/Downloads/outlook.txt');
 const outDir = optionValue(args, '--out-dir', '/tmp/xi-mail-outlook-oauth-run');
@@ -202,10 +208,11 @@ for (const proxyFile of proxyFiles) {
 		backupProxies.push(proxyUrl);
 	}
 }
-const codeSource = optionValue(args, '--code-source', 'ximail').toLowerCase();
+const codeSource = optionValue(args, '--code-source', 'local-imap').toLowerCase();
 const statusFile = optionValue(args, '--status-file', '');
 const onlyStatuses = new Set(optionValue(args, '--only-status', 'needs_recovery_email,needs_recovery_code').split(',').map(value => value.trim()).filter(Boolean));
 const startIndex = numberOption(args, '--start-index', 0);
+const onlyPending = hasFlag(args, '--only-pending');
 const max = numberOption(args, '--max', 5);
 const maxFailures = Math.max(0, numberOption(args, '--max-failures', 5));
 const concurrency = Math.max(1, numberOption(args, '--concurrency', 1));
@@ -216,6 +223,31 @@ const dryRun = hasFlag(args, '--dry-run');
 const shouldImport = hasFlag(args, '--import');
 const shouldSync = hasFlag(args, '--sync');
 const resume = !hasFlag(args, '--no-resume');
+// Shared across output directories so restarting the CLI cannot silently reset a stop.
+const runPausePath = fileURLToPath(new URL('../.outlook-oauth-run.local/pause.json', import.meta.url));
+
+try {
+	await assertRunNotPaused(runPausePath);
+} catch (error) {
+	if (!(error instanceof RunPausedError)) throw error;
+	console.log(JSON.stringify({
+		total: 0,
+		tokenCount: 0,
+		aborted: true,
+		persistedPause: true,
+		stopReason: error.record.reason,
+		pausedAt: error.record.pausedAt,
+		index: error.record.index,
+	}, null, 2));
+	process.exit(2);
+}
+
+if (codeSource === 'local-imap') {
+	const missing = recoveryEmails.filter(email => !hasLocalGmailCredentials(env, email));
+	if (missing.length) {
+		throw new Error('local gmail credentials not configured for: ' + missing.map(maskEmail).join(', '));
+	}
+}
 
 await mkdir(outDir, { recursive: true });
 const resultPath = path.join(outDir, 'results.jsonl');
@@ -223,10 +255,18 @@ const tokenPath = path.join(outDir, 'tokens.jsonl');
 const summaryPath = path.join(outDir, 'summary.json');
 const tracePath = path.join(outDir, 'trace.jsonl');
 
+const xiMail = createXiMailClientFromEnv(env);
 let accounts = parseAccountList(await readFile(accountFile, 'utf8')).map((account, index) => ({ ...account, index }));
 const selectedIndexes = await loadStatusIndexes(statusFile, onlyStatuses);
 if (selectedIndexes) {
 	accounts = accounts.filter(account => selectedIndexes.has(account.index));
+}
+if (onlyPending) {
+	const pendingEmails = new Set((await xiMail.listConnections())
+		.filter(connection => String(connection.provider || '').toLowerCase() === 'outlook'
+			&& String(connection.status || '').toLowerCase() === 'pending')
+		.map(connection => String(connection.accountEmail || connection.email || '').toLowerCase()));
+	accounts = accounts.filter(account => pendingEmails.has(account.email.toLowerCase()));
 }
 accounts = accounts.filter(account => account.index >= startIndex).slice(0, max);
 if (resume) {
@@ -246,6 +286,7 @@ console.log(JSON.stringify({
 	selected: accounts.length,
 	startIndex,
 	max,
+	onlyPending,
 	maxFailures,
 	concurrency,
 	trace: shouldTrace,
@@ -259,7 +300,6 @@ if (dryRun) {
 	process.exit(0);
 }
 
-const xiMail = createXiMailClientFromEnv(env);
 const codeProvider = codeSource === 'local-imap'
 	? createLocalGmailCodeProvider({ env, waitSeconds })
 	: createXiMailCodeProvider({ xiMailClient: xiMail, recoveryEmail: recoveryEmails[0], waitSeconds });
@@ -319,6 +359,7 @@ async function processAccount(account) {
 		const transient = /^(credential_email_send_failed|send_ott_failed|verify_code_failed|error)$/.test(result.status);
 		const safeResult = {
 			index: account.index,
+			createdAt: new Date().toISOString(),
 			email: maskEmail(account.email),
 			status: transient ? 'deferred' : result.status,
 			reason: transient ? result.status : undefined,
@@ -331,22 +372,27 @@ async function processAccount(account) {
 			tokenRecords.push(result.tokenRecord);
 			await appendJsonLine(tokenPath, result.tokenRecord);
 			await chmod(tokenPath, 0o600).catch(() => {});
-		} else if (!transient && result.status !== 'success') {
+		} else if (result.status !== 'success') {
 			failureCount += 1;
+			if (result.status === 'provider_abuse' && !stopReason) {
+				stopReason = 'provider_abuse';
+			}
 			if (maxFailures && failureCount >= maxFailures && !stopReason) {
 				stopReason = `max_failures_reached:${failureCount}`;
 			}
+			if (stopReason) await pauseRun(runPausePath, { reason: stopReason, index: account.index });
 		}
 		const counterStatus = transient ? 'deferred' : result.status;
 		counters[counterStatus] = (counters[counterStatus] || 0) + 1;
 		console.log(`[outlook-oauth] ${done + 1}/${accounts.length} #${account.index} ${maskEmail(account.email)} => ${counterStatus}${transient ? ` (${result.status})` : ''}`);
 		if (/^(credential_email_send_failed|send_ott_failed|verify_code_failed)$/.test(result.status)
-			&& failureDelaySeconds > 0 && done + 1 < accounts.length) {
+			&& failureDelaySeconds > 0 && done + 1 < accounts.length && !stopReason) {
 			await sleep(failureDelaySeconds * 1000);
 		}
 	} catch (error) {
 		const safeResult = {
 			index: account.index,
+			createdAt: new Date().toISOString(),
 			email: maskEmail(account.email),
 			status: 'error',
 			error: String(error?.message || error).slice(0, 300),
@@ -357,6 +403,7 @@ async function processAccount(account) {
 		if (maxFailures && failureCount >= maxFailures && !stopReason) {
 			stopReason = `max_failures_reached:${failureCount}`;
 		}
+		if (stopReason) await pauseRun(runPausePath, { reason: stopReason, index: account.index });
 		console.log(`[outlook-oauth] ${done + 1}/${accounts.length} #${account.index} ${maskEmail(account.email)} => error`);
 	} finally {
 		done += 1;

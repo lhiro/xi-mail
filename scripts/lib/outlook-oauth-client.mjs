@@ -253,8 +253,15 @@ function summarizeCredentialError(json = {}) {
 	return redact(parts.join(' ') || JSON.stringify(json || {}).slice(0, 300));
 }
 
-function classifyPage({ text = '', url = '', redirectUri }) {
+export function classifyPage({ text = '', url = '', redirectUri }) {
 	const pageText = stripText(text);
+	if (/^https:\/\/account\.live\.com\/Abuse(?:[/?#]|$)/i.test(url)) {
+		return { status: 'provider_abuse', detail: 'Microsoft account abuse protection page' };
+	}
+	if (/^https:\/\/account\.live\.com\/recover(?:[/?#]|$)/i.test(url)
+		&& /detected unusual activity|credentials are at risk|change your password|Microsoft Authenticator app/i.test(pageText)) {
+		return { status: 'account_recovery_required', detail: 'Microsoft account recovery and authenticator approval required' };
+	}
 	if (url.startsWith(redirectUri) && url.includes('code=')) {
 		return { status: 'auth_code', code: new URL(url).searchParams.get('code') };
 	}
@@ -271,6 +278,9 @@ function classifyPage({ text = '', url = '', redirectUri }) {
 	if (/oauth20_authorize\.srf/i.test(url) && /[?&]res=success(?:&|$)/i.test(url)
 		&& /javascript required to sign in|\bcontinue\b/i.test(pageText)) {
 		return { status: 'continue' };
+	}
+	if (/identity\/confirm/i.test(url) && /rawProofList|Proofs\/SendOtt/i.test(text)) {
+		return { status: 'identity_confirm' };
 	}
 	if (/Enter the code we sent|Enter your security code|iOttText|Verification code|安全代码/i.test(text) || /proofs\/Verify/i.test(url)) {
 		return { status: 'proof_verify_code' };
@@ -291,6 +301,14 @@ function classifyPage({ text = '', url = '', redirectUri }) {
 		return { status: 'needs_interactive_verification' };
 	}
 	return { status: 'continue' };
+}
+
+function terminalPageResult(step, redirectUri) {
+	const result = classifyPage({ text: step.text || '', url: step.url || '', redirectUri });
+	if (['provider_abuse', 'account_recovery_required', 'login_failed', 'needs_interactive_verification'].includes(result.status)) {
+		return { ...result, url: redact(step.url || '') };
+	}
+	return null;
 }
 
 function authUrl(config) {
@@ -694,6 +712,8 @@ export class OutlookProtocolOAuthClient {
 	}
 
 	async handleAddProof(state, step) {
+		const blocked = terminalPageResult(step, this.config.redirectUri);
+		if (blocked) return blocked;
 		await this.traceStep(state, { phase: 'add_enter', url: step.url, title: titleOf(step.text), text: step.text });
 		let form = firstForm(step.text);
 		let credentialHandoff = null;
@@ -702,6 +722,8 @@ export class OutlookProtocolOAuthClient {
 			step = await this.postForm(state, absoluteUrl(form.action, step.url), form.inputs, {}, step.url);
 			step = await this.followRedirects(state, step);
 			await this.traceStep(state, { phase: 'add_rendered', url: step.url, title: titleOf(step.text), text: step.text });
+			const blocked = terminalPageResult(step, this.config.redirectUri);
+			if (blocked) return blocked;
 			form = firstForm(step.text);
 		}
 		if (!form?.action || !/proofs\/Add/i.test(form.action) || !('EmailAddress' in form.inputs)) {
@@ -734,6 +756,8 @@ export class OutlookProtocolOAuthClient {
 	}
 
 	async handleVerifyForm(state, step, afterMs = Date.now()) {
+		const blocked = terminalPageResult(step, this.config.redirectUri);
+		if (blocked) return blocked;
 		const form = firstForm(step.text);
 		await this.traceStep(state, {
 			phase: 'verify_enter',
@@ -767,11 +791,15 @@ export class OutlookProtocolOAuthClient {
 	}
 
 	async handleIdentityConfirm(state, step) {
+		const blocked = terminalPageResult(step, this.config.redirectUri);
+		if (blocked) return blocked;
 		let form = firstForm(step.text || '');
 		if (form?.action && /identity\/confirm/i.test(form.action) && !extractConfig(step.text || '')) {
 			step = await this.postForm(state, absoluteUrl(form.action, step.url), form.inputs, {}, step.url);
 			step = await this.followRedirects(state, step);
 		}
+		const blockedAfterHandoff = terminalPageResult(step, this.config.redirectUri);
+		if (blockedAfterHandoff) return blockedAfterHandoff;
 		const pageConfig = extractConfig(step.text);
 		await this.traceStep(state, {
 			phase: 'identity_enter',
@@ -890,6 +918,8 @@ export class OutlookProtocolOAuthClient {
 				text: step.text,
 			});
 
+			const blocked = terminalPageResult(step, this.config.redirectUri);
+			if (blocked) return blocked;
 			if (pageClass.status === 'auth_code') {
 				const token = await this.exchangeCode(state, pageClass.code);
 				const me = await this.graphMe(token.access_token);

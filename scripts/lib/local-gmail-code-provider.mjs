@@ -9,7 +9,8 @@ import imaplib
 import json
 import re
 import sys
-from datetime import timezone
+from datetime import datetime, timezone
+from urllib.parse import urlparse
 
 req = json.load(sys.stdin)
 user = req["user"]
@@ -18,6 +19,36 @@ host = req.get("host") or "imap.gmail.com"
 port = int(req.get("port") or 993)
 prefix = req["account_email"].split("@", 1)[0][:2]
 after_ms = int(req.get("after_ms") or 0)
+proxies = req.get("proxies") or [""]
+
+def open_imap(proxy):
+    if not proxy:
+        return imaplib.IMAP4_SSL(host, port, timeout=12)
+    import socks
+    parsed = urlparse(proxy)
+    proxy_types = {
+        "http": socks.HTTP,
+        "https": socks.HTTP,
+        "socks5": socks.SOCKS5,
+        "socks5h": socks.SOCKS5,
+    }
+    if parsed.scheme not in proxy_types or not parsed.hostname:
+        raise ValueError("unsupported IMAP proxy")
+
+    class ProxyIMAP4SSL(imaplib.IMAP4_SSL):
+        def _create_socket(self, timeout):
+            raw = socks.create_connection(
+                (self.host, self.port),
+                timeout=timeout,
+                proxy_type=proxy_types[parsed.scheme],
+                proxy_addr=parsed.hostname,
+                proxy_port=parsed.port,
+                proxy_username=parsed.username,
+                proxy_password=parsed.password,
+            )
+            return self.ssl_context.wrap_socket(raw, server_hostname=self.host)
+
+    return ProxyIMAP4SSL(host, port, timeout=12)
 
 def decode_header(value):
     parts = []
@@ -40,42 +71,52 @@ def body_text(message):
             continue
     return "\n".join(chunks)
 
-try:
-    client = imaplib.IMAP4_SSL(host, port, timeout=20)
-    client.login(user, password)
-    client.select("INBOX", readonly=True)
-    status, data = client.search(None, 'SUBJECT "security code"')
-    ids = (data[0] or b"").split()[-40:] if status == "OK" and data else []
-    for uid in reversed(ids):
-        status, fetched = client.fetch(uid, "(RFC822)")
-        raw = b"".join(item[1] for item in fetched if isinstance(item, tuple))
-        if not raw:
-            continue
-        message = email.message_from_bytes(raw)
-        sent_ms = 0
-        try:
-            parsed = email.utils.parsedate_to_datetime(message.get("Date"))
-            sent_ms = int(parsed.replace(tzinfo=parsed.tzinfo or timezone.utc).timestamp() * 1000)
-        except Exception:
-            pass
-        if after_ms and sent_ms and sent_ms < after_ms - 60000:
-            continue
-        subject = decode_header(message.get("Subject", ""))
-        text = subject + "\n" + body_text(message)
-        if not re.search(r"Microsoft account security code|security code", text, re.I):
-            continue
-        if prefix and not re.search(r"\\b" + re.escape(prefix) + r"\\*{2,}", text, re.I):
-            continue
-        match = re.search(r"security code\\s*:\\s*(\\d{6,8})", text, re.I)
-        if not match:
-            match = re.search(r"Microsoft account security code[^0-9]{0,160}(\\d{6,8})", text, re.I)
-        if match:
-            print(match.group(1))
-            break
-    client.logout()
-except Exception:
-    # The caller handles polling/retry; never print credentials or server text.
-    pass
+for proxy in proxies:
+    client = None
+    try:
+        client = open_imap(proxy)
+        client.login(user, password)
+        for folder in ("INBOX", '"[Gmail]/All Mail"'):
+            client.select(folder, readonly=True)
+            criterion = ['SUBJECT "Microsoft account security code"']
+            if after_ms:
+                since = datetime.fromtimestamp((after_ms - 60000) / 1000, timezone.utc)
+                criterion.extend(["SINCE", since.strftime("%d-%b-%Y")])
+            status, data = client.search(None, *criterion)
+            ids = (data[0] or b"").split()[-20:] if status == "OK" and data else []
+            for uid in reversed(ids):
+                status, fetched = client.fetch(uid, "(RFC822)")
+                raw = b"".join(item[1] for item in fetched if isinstance(item, tuple))
+                if not raw:
+                    continue
+                message = email.message_from_bytes(raw)
+                sent_ms = 0
+                try:
+                    parsed = email.utils.parsedate_to_datetime(message.get("Date"))
+                    sent_ms = int(parsed.replace(tzinfo=parsed.tzinfo or timezone.utc).timestamp() * 1000)
+                except Exception:
+                    pass
+                if after_ms and sent_ms and sent_ms < after_ms - 60000:
+                    continue
+                subject = decode_header(message.get("Subject", ""))
+                text = subject + "\n" + body_text(message)
+                if prefix and not re.search(r"\b" + re.escape(prefix) + r"\*{2,}", text, re.I):
+                    continue
+                match = re.search(r"security code\s*:\s*(\d{6,8})", text, re.I)
+                if not match:
+                    match = re.search(r"Microsoft account security code[^0-9]{0,160}(\d{6,8})", text, re.I)
+                if match:
+                    print(match.group(1))
+                    sys.exit(0)
+    except Exception:
+        # Try the next local proxy without disclosing credentials or message contents.
+        pass
+    finally:
+        if client is not None:
+            try:
+                client.logout()
+            except Exception:
+                pass
 `;
 
 function sleep(ms) {
@@ -105,13 +146,27 @@ function parseAccounts(value = '') {
 	return accounts;
 }
 
-export function createLocalGmailCodeProvider({ env, waitSeconds = 90, pollMs = 5000 } = {}) {
+function configuredPasswords(env) {
 	const passwords = parseAccounts(env?.GMAIL_ACCOUNTS || '');
+	for (const [email, password] of parseAccounts(env?.GMAIL_RECOVERY_ACCOUNTS || '')) {
+		passwords.set(email, password);
+	}
 	if (env?.GMAIL_ADDRESS && env?.GMAIL_IMAP_PASSWORD) {
 		passwords.set(String(env.GMAIL_ADDRESS).toLowerCase(), String(env.GMAIL_IMAP_PASSWORD));
 	}
+	return passwords;
+}
+
+export function hasLocalGmailCredentials(env, email) {
+	return configuredPasswords(env).has(String(email || '').trim().toLowerCase());
+}
+
+export function createLocalGmailCodeProvider({ env, waitSeconds = 90, pollMs = 5000 } = {}) {
+	const passwords = configuredPasswords(env);
 	const host = env?.GMAIL_IMAP_HOST || 'imap.gmail.com';
 	const port = Number(env?.GMAIL_IMAP_PORT || 993);
+	const proxies = String(env?.GMAIL_IMAP_PROXIES || env?.GMAIL_IMAP_PROXY || '')
+		.split(',').map(value => value.trim()).filter(Boolean);
 	return async ({ accountEmail, recoveryEmail, afterMs }) => {
 		const user = String(recoveryEmail || '').toLowerCase();
 		const password = passwords.get(user);
@@ -121,8 +176,8 @@ export function createLocalGmailCodeProvider({ env, waitSeconds = 90, pollMs = 5
 		const deadline = Date.now() + waitSeconds * 1000;
 		while (Date.now() < deadline) {
 			const code = await runPython(
-				{ user, password, host, port, account_email: accountEmail, after_ms: afterMs },
-				Math.min(15000, Math.max(1000, deadline - Date.now())),
+				{ user, password, host, port, proxies, account_email: accountEmail, after_ms: afterMs },
+				Math.min(30000, Math.max(1000, deadline - Date.now())),
 			);
 			if (/^\d{6,8}$/.test(code)) {
 				return code;
