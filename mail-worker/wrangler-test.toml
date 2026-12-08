@@ -4,7 +4,11 @@ compatibility_date = "2025-06-04"
 keep_vars = true
 
 [observability]
-enabled = true
+enabled = false
+
+[observability.logs]
+enabled = false
+invocation_logs = false
 
 [[d1_databases]]
 binding = "db"			#d1数据库绑定名默认不可修改
@@ -27,7 +31,7 @@ not_found_handling = "single-page-application"
 run_worker_first = true
 
 [triggers]
-crons = ["*/5 * * * *"]	#每 5 分钟同步一次已就绪的外部邮箱连接
+crons = []	#定时轮询已停用
 
 
 [vars]

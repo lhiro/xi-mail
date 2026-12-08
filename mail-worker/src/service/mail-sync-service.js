@@ -1,4 +1,4 @@
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, inArray, lt, sql } from 'drizzle-orm';
 import BizError from '../error/biz-error';
 import { emailConst, isDel } from '../const/entity-const';
 import account from '../entity/account';
@@ -107,13 +107,21 @@ async function claimSyncTask(c, connectionId, folder, pageToken = '') {
 	return { task: task || null, reason: task ? '' : 'in_flight' };
 }
 
-async function completeSyncTask(c, taskId, status, error = '') {
+async function completeSyncTask(c, taskId, status, error = '', connectionId = null) {
 	await orm(c).update(mailSyncTask).set({
 		status,
 		lastError: error,
 		lockedUntil: null,
 		updateTime: new Date().toISOString(),
 	}).where(eq(mailSyncTask.taskId, taskId)).run();
+
+	if (Number.isInteger(Number(connectionId)) && Number(connectionId) > 0) {
+		await orm(c).delete(mailSyncTask).where(and(
+			eq(mailSyncTask.connectionId, Number(connectionId)),
+			lt(mailSyncTask.taskId, taskId),
+			inArray(mailSyncTask.status, ['completed', 'failed']),
+		)).run();
+	}
 }
 
 async function latestRemoteUid(c, connectionId, folder) {
@@ -347,7 +355,7 @@ const mailSyncService = {
 			const queuedNext = Boolean(options.syncAll && (sinceUid > 0 || page?.sinceUid > 0))
 				&& await enqueueNextPage(c, connection.connectionId, folder, top, page, sinceUid);
 			await mailConnectionService.updateSyncState(c, connection.connectionId, 'success');
-			await completeSyncTask(c, task.taskId, 'completed');
+			await completeSyncTask(c, task.taskId, 'completed', '', connection.connectionId);
 
 			return {
 				skipped: false,
@@ -369,7 +377,7 @@ const mailSyncService = {
 		} catch (error) {
 			const message = syncErrorMessage(error);
 			await mailConnectionService.updateSyncState(c, connection.connectionId, 'error', message);
-			await completeSyncTask(c, task.taskId, 'failed', message);
+			await completeSyncTask(c, task.taskId, 'failed', message, connection.connectionId);
 			throw new BizError(message, error?.code || error?.status || 502);
 		}
 	},
